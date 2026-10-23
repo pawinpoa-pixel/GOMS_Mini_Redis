@@ -1,12 +1,16 @@
+mod cli;
+
+use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const ADDRESS: &str = "127.0.0.1:6379";
-
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let listener = TcpListener::bind(ADDRESS).await?;
-    println!("listening on {ADDRESS}");
+    let args = cli::Args::parse();
+    let address = format!("127.0.0.1:{}", args.port);
+
+    let listener = TcpListener::bind(&address).await?;
+    println!("listening on {address}");
 
     loop {
         let (socket, addr) = listener.accept().await?;
