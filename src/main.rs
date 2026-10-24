@@ -1,4 +1,5 @@
 mod cli;
+mod frame;
 
 use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
