@@ -1,7 +1,8 @@
 mod cli;
 
+use Mini_Redis::connection::Connection;
+use Mini_Redis::frame::Frame;
 use clap::Parser;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::main]
@@ -26,16 +27,11 @@ async fn main() -> std::io::Result<()> {
     }
 }
 
-/// For now, answer every message with PONG.
-/// Later steps will actually read the command.
-async fn handle_client(mut socket: TcpStream) -> std::io::Result<()> {
-    let mut buf = [0u8; 1024];
+async fn handle_client(socket: TcpStream) -> std::io::Result<()> {
+    let mut connection = Connection::new(socket);
 
-    loop {
-        let n = socket.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(()); // the client closed the connection
-        }
-        socket.write_all(b"+PONG\r\n").await?;
+    while let Some(_frame) = connection.read_frame().await? {
+        connection.write_frame(&Frame::Simple("PONG".into())).await?;
     }
+    Ok(())
 }
