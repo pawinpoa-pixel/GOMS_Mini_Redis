@@ -1,8 +1,9 @@
 mod cli;
 
-use Mini_Redis::connection::Connection;
-use Mini_Redis::frame::Frame;
 use clap::Parser;
+use Mini_Redis::connection::Connection;
+use Mini_Redis::command::Command;
+use Mini_Redis::execute::execute;
 use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::main]
@@ -27,11 +28,17 @@ async fn main() -> std::io::Result<()> {
     }
 }
 
+/// Reads commands one at a time and answers each one.
 async fn handle_client(socket: TcpStream) -> std::io::Result<()> {
     let mut connection = Connection::new(socket);
 
-    while let Some(_frame) = connection.read_frame().await? {
-        connection.write_frame(&Frame::Simple("PONG".into())).await?;
+    while let Some(frame) = connection.read_frame().await? {
+        let reply = match Command::from_frame(frame) {
+            Ok(command) => execute(command),
+            // A bad command gets an error reply, but the client stays connected.
+            Err(e) => e.into_frame(),
+        };
+        connection.write_frame(&reply).await?;
     }
     Ok(())
 }

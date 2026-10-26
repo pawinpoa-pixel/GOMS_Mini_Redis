@@ -26,6 +26,13 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+impl CommandError {
+    /// The error reply we send to the client.
+    pub fn into_frame(self) -> Frame {
+        Frame::Error(self.0)
+    }
+}
+
 impl Command {
      pub fn from_frame(frame: Frame) -> Result<Command, CommandError> {
           let words = into_words(frame)?;
