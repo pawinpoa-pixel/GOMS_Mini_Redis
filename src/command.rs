@@ -11,6 +11,10 @@ use std::fmt;
 pub enum Command {
      /// `PING` or `PING message`
      Ping(Option<Vec<u8>>),
+     /// `GET key`
+     Get { key: Vec<u8> },
+     /// `SET key value` (no options like EX or NX)
+     Set { key: Vec<u8>, value: Vec<u8> },
 }
 
 /// The command is unknown or has the wrong arguments.
@@ -48,6 +52,21 @@ impl Command {
                     [message] => Ok(Command::Ping(Some(message.clone()))),
                     _ => Err(wrong_number_of_args("ping")),
                },
+               "get" => match args {
+                    [key] => Ok(Command::Get { key: key.clone() }),
+                    _ => Err(wrong_number_of_args("get")),
+               },
+               "set" => match args {
+                    [key, value] => Ok(Command::Set {
+                         key: key.clone(),
+                         value: value.clone(),
+                    }),
+                    // Real Redis would read extra words as options (EX, NX, ...).
+                    // We don't support options, so we reject them like Redis
+                    // rejects options it doesn't know.
+                    [_, _, ..] => Err(CommandError("ERR syntax error".into())),
+                    _ => Err(wrong_number_of_args("set")),
+               },
                _ => Err(CommandError(format!("ERR unknown command '{name}'"))),
           }
      }
@@ -68,7 +87,9 @@ fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
 }
 
 fn wrong_number_of_args(name: &str) -> CommandError {
-     CommandError(format!("ERR wrong number of arguments for '{name}' command"))
+     CommandError(format!(
+          "ERR wrong number of arguments for '{name}' command"
+     ))
 }
 
 #[cfg(test)]
@@ -77,7 +98,12 @@ mod tests {
 
      /// Builds a frame the way a client sends it, e.g. `command(&["PING", "hi"])`.
      fn command(words: &[&str]) -> Frame {
-          Frame::Array(words.iter().map(|w| Frame::Bulk(w.as_bytes().to_vec())).collect())
+          Frame::Array(
+               words
+                    .iter()
+                    .map(|w| Frame::Bulk(w.as_bytes().to_vec()))
+                    .collect(),
+          )
      }
 
      fn error(message: &str) -> Result<Command, CommandError> {
@@ -99,8 +125,14 @@ mod tests {
 
      #[test]
      fn command_names_ignore_case() {
-          assert_eq!(Command::from_frame(command(&["ping"])), Ok(Command::Ping(None)));
-          assert_eq!(Command::from_frame(command(&["PiNg"])), Ok(Command::Ping(None)));
+          assert_eq!(
+               Command::from_frame(command(&["ping"])),
+               Ok(Command::Ping(None))
+          );
+          assert_eq!(
+               Command::from_frame(command(&["PiNg"])),
+               Ok(Command::Ping(None))
+          );
      }
 
      #[test]

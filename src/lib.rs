@@ -3,3 +3,4 @@ pub mod parser;
 pub mod connection;
 pub mod command;
 pub mod execute;
+pub mod db;
