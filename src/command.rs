@@ -1,0 +1,106 @@
+//! Turns a frame from the client into a `Command` we understand.
+//!
+//! Clients send every command as an array of bulk strings,
+//! e.g. `PING hello` arrives as `*2\r\n$4\r\nPING\r\n$5\r\nhello\r\n`.
+//! This file only checks the shape of the command. Running it is elsewhere.
+
+use crate::frame::Frame;
+use std::fmt;
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+     /// `PING` or `PING message`
+     Ping(Option<Vec<u8>>),
+}
+
+/// The command is unknown or has the wrong arguments.
+/// The message is what we send back to the client, e.g. `ERR unknown command 'foo'`.
+#[derive(Debug, PartialEq)]
+pub struct CommandError(String);
+
+impl fmt::Display for CommandError {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+          write!(f, "{}", self.0)
+     }
+}
+
+impl std::error::Error for CommandError {}
+
+impl Command {
+     pub fn from_frame(frame: Frame) -> Result<Command, CommandError> {
+          let words = into_words(frame)?;
+          let Some((name, args)) = words.split_first() else {
+               return Err(CommandError("ERR empty command".into()));
+          };
+
+          // Command names are case-insensitive: PING, ping and PiNg are the same.
+          let name = String::from_utf8_lossy(name);
+          match name.to_lowercase().as_str() {
+               "ping" => match args {
+                    [] => Ok(Command::Ping(None)),
+                    [message] => Ok(Command::Ping(Some(message.clone()))),
+                    _ => Err(wrong_number_of_args("ping")),
+               },
+               _ => Err(CommandError(format!("ERR unknown command '{name}'"))),
+          }
+     }
+}
+
+/// Checks the frame is an array of bulk strings and returns those strings.
+fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
+     let Frame::Array(items) = frame else {
+          return Err(CommandError("ERR expected an array of bulk strings".into()));
+     };
+     items
+          .into_iter()
+          .map(|item| match item {
+               Frame::Bulk(word) => Ok(word),
+               _ => Err(CommandError("ERR expected an array of bulk strings".into())),
+          })
+          .collect()
+}
+
+fn wrong_number_of_args(name: &str) -> CommandError {
+     CommandError(format!("ERR wrong number of arguments for '{name}' command"))
+}
+
+#[cfg(test)]
+mod tests {
+     use super::*;
+
+     /// Builds a frame the way a client sends it, e.g. `command(&["PING", "hi"])`.
+     fn command(words: &[&str]) -> Frame {
+          Frame::Array(words.iter().map(|w| Frame::Bulk(w.as_bytes().to_vec())).collect())
+     }
+
+     fn error(message: &str) -> Result<Command, CommandError> {
+          Err(CommandError(message.into()))
+     }
+
+     #[test]
+     fn parses_ping() {
+          assert_eq!(Command::from_frame(command(&["PING"])), Ok(Command::Ping(None)));
+     }
+
+     #[test]
+     fn parses_ping_with_message() {
+          assert_eq!(
+               Command::from_frame(command(&["PING", "hello"])),
+               Ok(Command::Ping(Some(b"hello".to_vec())))
+          );
+     }
+
+     #[test]
+     fn command_names_ignore_case() {
+          assert_eq!(Command::from_frame(command(&["ping"])), Ok(Command::Ping(None)));
+          assert_eq!(Command::from_frame(command(&["PiNg"])), Ok(Command::Ping(None)));
+     }
+
+     #[test]
+     fn rejects_ping_with_too_many_args() {
+          assert_eq!(
+               Command::from_frame(command(&["PING", "a", "b"])),
+               error("ERR wrong number of arguments for 'ping' command")
+          );
+     }
+}

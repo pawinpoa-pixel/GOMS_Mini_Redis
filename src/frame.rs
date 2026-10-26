@@ -5,20 +5,20 @@ Spec: https://redis.io/docs/latest/develop/reference/protocol-spec/
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
-    /// `+OK\r\n` (short text, must not contain `\r` or `\n`)
-    Simple(String),
-    /// `-ERR something went wrong\r\n`
-    Error(String),
-    /// `:42\r\n`
-    Integer(i64),
-    /// `$5\r\nhello\r\n` (length first, so it can hold any bytes)
-    Bulk(Vec<u8>),
-    /// `$-1\r\n` means "no value", e.g. GET on a missing key
-    Null,
-    /// `*-1\r\n` means "no array", e.g. BLPOP timing out
-    NullArray,
-    /// `*2\r\n` followed by 2 frames
-    Array(Vec<Frame>),
+     /// `+OK\r\n` (short text, must not contain `\r` or `\n`)
+     Simple(String),
+     /// `-ERR something went wrong\r\n`
+     Error(String),
+     /// `:42\r\n`
+     Integer(i64),
+     /// `$5\r\nhello\r\n` (length first, so it can hold any bytes)
+     Bulk(Vec<u8>),
+     /// `$-1\r\n` means "no value", e.g. GET on a missing key
+     Null,
+     /// `*-1\r\n` means "no array", e.g. BLPOP timing out
+     NullArray,
+     /// `*2\r\n` followed by 2 frames
+     Array(Vec<Frame>),
 }
 
 impl Frame {
