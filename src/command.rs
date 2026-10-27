@@ -17,6 +17,8 @@ pub enum Command {
      Set { key: Vec<u8>, value: Vec<u8> },
      /// `EXISTS key [key ...]`
      Exists { keys: Vec<Vec<u8>> },
+     /// `SELECT index` (the range 0..=15 is checked when it runs)
+     Select { index: i64 },
 }
 
 /// The command is unknown or has the wrong arguments.
@@ -75,6 +77,12 @@ impl Command {
                          keys: keys.to_vec(),
                     }),
                },
+               "select" => match args {
+                    [index] => Ok(Command::Select {
+                         index: integer(index)?,
+                    }),
+                    _ => Err(wrong_number_of_args("select")),
+               },
                _ => Err(CommandError(format!("ERR unknown command '{name}'"))),
           }
      }
@@ -93,6 +101,14 @@ fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
                _ => Err(CommandError("ERR expected an array of bulk strings".into())),
           })
           .collect()
+}
+
+/// Reads an argument like `"3"` as a number.
+fn integer(word: &[u8]) -> Result<i64, CommandError> {
+     std::str::from_utf8(word)
+          .ok()
+          .and_then(|text| text.parse().ok())
+          .ok_or_else(|| CommandError("ERR value is not an integer or out of range".into()))
 }
 
 fn wrong_number_of_args(name: &str) -> CommandError {
@@ -165,6 +181,26 @@ mod tests {
                Ok(Command::Exists {
                     keys: vec![b"a".to_vec(), b"b".to_vec(), b"a".to_vec()]
                })
+          );
+     }
+
+     #[test]
+     fn parses_select() {
+          assert_eq!(
+               Command::from_frame(command(&["SELECT", "3"])),
+               Ok(Command::Select { index: 3 })
+          );
+     }
+
+     #[test]
+     fn rejects_select_with_bad_args() {
+          assert_eq!(
+               Command::from_frame(command(&["SELECT", "two"])),
+               error("ERR value is not an integer or out of range")
+          );
+          assert_eq!(
+               Command::from_frame(command(&["SELECT"])),
+               error("ERR wrong number of arguments for 'select' command")
           );
      }
 }
