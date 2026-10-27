@@ -65,7 +65,7 @@ mod tests {
           session.db().set(b"name".to_vec(), b"Ada".to_vec());
           assert_eq!(
                databases.get(0).unwrap().get(b"name"),
-               Some(b"Ada".to_vec())
+               Ok(Some(b"Ada".to_vec()))
           );
      }
 
@@ -78,9 +78,9 @@ mod tests {
           session.db().set(b"name".to_vec(), b"Ada".to_vec());
           assert_eq!(
                databases.get(15).unwrap().get(b"name"),
-               Some(b"Ada".to_vec())
+               Ok(Some(b"Ada".to_vec()))
           );
-          assert_eq!(databases.get(0).unwrap().get(b"name"), None);
+          assert_eq!(databases.get(0).unwrap().get(b"name"), Ok(None));
      }
 
      #[test]

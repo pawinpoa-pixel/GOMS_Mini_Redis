@@ -1,5 +1,6 @@
 //! Runs a command and builds the reply to send back.
 
+use crate::db::WrongType;
 use crate::command::Command;
 use crate::frame::Frame;
 use crate::session::Session;
@@ -9,14 +10,19 @@ pub fn execute(command: Command, session: &mut Session) -> Frame {
         Command::Ping(None) => Frame::Simple("PONG".into()),
         Command::Ping(Some(message)) => Frame::Bulk(message),
         Command::Get { key } => match session.db().get(&key) {
-            Some(value) => Frame::Bulk(value),
-            None => Frame::Null,
+            Ok(Some(value)) => Frame::Bulk(value),
+            Ok(None) => Frame::Null,
+            Err(WrongType) => wrong_type(),
         },
         Command::Set { key, value } => {
             session.db().set(key, value);
             Frame::Simple("OK".into())
         }
         Command::Exists { keys } => Frame::Integer(session.db().count_existing(&keys) as i64),
+        Command::Push { side, key, values } => match session.db().push(key, values, side) {
+            Ok(length) => Frame::Integer(length as i64),
+            Err(WrongType) => wrong_type(),
+        },
         Command::Select { index } => match session.select(index) {
             Ok(()) => Frame::Simple("OK".into()),
             Err(message) => Frame::Error(message.into()),
@@ -24,10 +30,15 @@ pub fn execute(command: Command, session: &mut Session) -> Frame {
     }
 }
 
+/// The error real Redis sends when a command meets the wrong kind of value.
+fn wrong_type() -> Frame {
+    Frame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Databases;
+    use crate::db::{Databases, Side};
 
     fn new_session() -> Session {
         Session::new(Databases::new())
@@ -94,5 +105,44 @@ mod tests {
             execute(Command::Select { index: 16 }, &mut new_session()),
             Frame::Error("ERR DB index is out of range".into())
         );
+    }
+
+    #[test]
+    fn exists_replies_with_the_count() {
+        let mut session = new_session();
+        execute(set("name", "Ada"), &mut session);
+
+        let exists = Command::Exists {
+            keys: vec![b"name".to_vec(), b"age".to_vec(), b"name".to_vec()],
+        };
+        assert_eq!(execute(exists, &mut session), Frame::Integer(2));
+    }
+
+    fn rpush(key: &str, values: &[&str]) -> Command {
+        Command::Push {
+            side: Side::Right,
+            key: key.as_bytes().to_vec(),
+            values: values.iter().map(|v| v.as_bytes().to_vec()).collect(),
+        }
+    }
+
+    #[test]
+    fn push_replies_with_the_new_length() {
+        let mut session = new_session();
+        assert_eq!(
+            execute(rpush("q", &["a", "b"]), &mut session),
+            Frame::Integer(2)
+        );
+        assert_eq!(execute(rpush("q", &["c"]), &mut session), Frame::Integer(3));
+    }
+
+    #[test]
+    fn mixing_strings_and_lists_replies_wrongtype() {
+        let mut session = new_session();
+        execute(rpush("q", &["a"]), &mut session);
+        execute(set("name", "Ada"), &mut session);
+
+        assert_eq!(execute(get("q"), &mut session), wrong_type());
+        assert_eq!(execute(rpush("name", &["a"]), &mut session), wrong_type());
     }
 }

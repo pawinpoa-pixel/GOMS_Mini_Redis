@@ -6,6 +6,7 @@
 
 use crate::frame::Frame;
 use std::fmt;
+use crate::db::Side;
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -19,6 +20,12 @@ pub enum Command {
      Exists { keys: Vec<Vec<u8>> },
      /// `SELECT index` (the range 0..=15 is checked when it runs)
      Select { index: i64 },
+     /// `LPUSH key value [value ...]` (side = Left) or `RPUSH ...` (side = Right)
+     Push {
+          side: Side,
+          key: Vec<u8>,
+          values: Vec<Vec<u8>>,
+     },
 }
 
 /// The command is unknown or has the wrong arguments.
@@ -77,6 +84,8 @@ impl Command {
                          keys: keys.to_vec(),
                     }),
                },
+               "lpush" => parse_push(Side::Left, "lpush", args),
+               "rpush" => parse_push(Side::Right, "rpush", args),
                "select" => match args {
                     [index] => Ok(Command::Select {
                          index: integer(index)?,
@@ -101,6 +110,18 @@ fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
                _ => Err(CommandError("ERR expected an array of bulk strings".into())),
           })
           .collect()
+}
+
+/// LPUSH and RPUSH take the same arguments: a key, then at least one value.
+fn parse_push(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, CommandError> {
+     match args {
+          [key, values @ ..] if !values.is_empty() => Ok(Command::Push {
+               side,
+               key: key.clone(),
+               values: values.to_vec(),
+          }),
+          _ => Err(wrong_number_of_args(name)),
+     }
 }
 
 /// Reads an argument like `"3"` as a number.
@@ -181,6 +202,38 @@ mod tests {
                Ok(Command::Exists {
                     keys: vec![b"a".to_vec(), b"b".to_vec(), b"a".to_vec()]
                })
+          );
+     }
+
+     #[test]
+     fn parses_lpush_and_rpush() {
+          assert_eq!(
+               Command::from_frame(command(&["LPUSH", "q", "a", "b"])),
+               Ok(Command::Push {
+                    side: Side::Left,
+                    key: b"q".to_vec(),
+                    values: vec![b"a".to_vec(), b"b".to_vec()]
+               })
+          );
+          assert_eq!(
+               Command::from_frame(command(&["rpush", "q", "a"])),
+               Ok(Command::Push {
+                    side: Side::Right,
+                    key: b"q".to_vec(),
+                    values: vec![b"a".to_vec()]
+               })
+          );
+     }
+
+     #[test]
+     fn rejects_push_without_values() {
+          assert_eq!(
+               Command::from_frame(command(&["RPUSH", "q"])),
+               error("ERR wrong number of arguments for 'rpush' command")
+          );
+          assert_eq!(
+               Command::from_frame(command(&["LPUSH"])),
+               error("ERR wrong number of arguments for 'lpush' command")
           );
      }
 
