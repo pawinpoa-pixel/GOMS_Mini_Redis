@@ -29,6 +29,13 @@ impl Db {
           let mut entries = self.entries.lock().unwrap();
           entries.insert(key, value);
      }
+
+     /// Counts how many of `keys` exist. A key listed twice counts twice.
+     /// All keys are checked under one lock, so the count is from one instant.
+     pub fn count_existing(&self, keys: &[Vec<u8>]) -> usize {
+          let entries = self.entries.lock().unwrap();
+          keys.iter().filter(|key| entries.contains_key(*key)).count()
+     }
 }
 
 #[cfg(test)]
@@ -62,5 +69,21 @@ mod tests {
           let other_client = db.clone();
           other_client.set(b"name".to_vec(), b"Ada".to_vec());
           assert_eq!(db.get(b"name"), Some(b"Ada".to_vec()));
+     }
+
+
+     #[test]
+     fn counts_existing_keys_including_repeats() {
+          let db = Db::new();
+          db.set(b"a".to_vec(), b"1".to_vec());
+          db.set(b"b".to_vec(), b"2".to_vec());
+
+          let keys = [
+               b"a".to_vec(),
+               b"missing".to_vec(),
+               b"b".to_vec(),
+               b"a".to_vec(),
+          ];
+          assert_eq!(db.count_existing(&keys), 3);
      }
 }

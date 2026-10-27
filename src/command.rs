@@ -15,6 +15,8 @@ pub enum Command {
      Get { key: Vec<u8> },
      /// `SET key value` (no options like EX or NX)
      Set { key: Vec<u8>, value: Vec<u8> },
+     /// `EXISTS key [key ...]`
+     Exists { keys: Vec<Vec<u8>> },
 }
 
 /// The command is unknown or has the wrong arguments.
@@ -67,10 +69,17 @@ impl Command {
                     [_, _, ..] => Err(CommandError("ERR syntax error".into())),
                     _ => Err(wrong_number_of_args("set")),
                },
+               "exists" => match args {
+                    [] => Err(wrong_number_of_args("exists")),
+                    keys => Ok(Command::Exists {
+                         keys: keys.to_vec(),
+                    }),
+               },
                _ => Err(CommandError(format!("ERR unknown command '{name}'"))),
           }
      }
 }
+
 
 /// Checks the frame is an array of bulk strings and returns those strings.
 fn into_words(frame: Frame) -> Result<Vec<Vec<u8>>, CommandError> {
@@ -140,6 +149,22 @@ mod tests {
           assert_eq!(
                Command::from_frame(command(&["PING", "a", "b"])),
                error("ERR wrong number of arguments for 'ping' command")
+          );
+     }
+
+     #[test]
+     fn parses_exists_with_one_or_more_keys() {
+          assert_eq!(
+               Command::from_frame(command(&["EXISTS", "a"])),
+               Ok(Command::Exists {
+                    keys: vec![b"a".to_vec()]
+               })
+          );
+          assert_eq!(
+               Command::from_frame(command(&["EXISTS", "a", "b", "a"])),
+               Ok(Command::Exists {
+                    keys: vec![b"a".to_vec(), b"b".to_vec(), b"a".to_vec()]
+               })
           );
      }
 }

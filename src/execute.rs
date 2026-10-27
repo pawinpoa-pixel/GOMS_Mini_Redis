@@ -16,6 +16,7 @@ pub fn execute(command: Command, db: &Db) -> Frame {
             db.set(key, value);
             Frame::Simple("OK".into())
         }
+        Command::Exists { keys } => Frame::Integer(db.count_existing(&keys) as i64),
     }
 }
 
