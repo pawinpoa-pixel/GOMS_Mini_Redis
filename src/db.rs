@@ -111,6 +111,28 @@ impl Db {
           Ok(list.len())
      }
 
+     /// Removes one item from the `side` end of the list at `key` and returns it.
+     /// Returns `None` if there is no list. Fails if `key` holds a string.
+     ///
+     /// Redis never keeps empty lists, so taking the last item deletes the key.
+     pub fn pop(&self, key: &[u8], side: Side) -> Result<Option<Vec<u8>>, WrongType> {
+          let mut entries = self.entries.lock().unwrap();
+          let list = match entries.get_mut(key) {
+               None => return Ok(None),
+               Some(Value::String(_)) => return Err(WrongType),
+               Some(Value::List(list)) => list,
+          };
+
+          let item = match side {
+               Side::Left => list.pop_front(),
+               Side::Right => list.pop_back(),
+          };
+          if list.is_empty() {
+               entries.remove(key);
+          }
+          Ok(item)
+     }
+
      /// Counts how many of `keys` exist. A key listed twice counts twice.
      /// All keys are checked under one lock, so the count is from one instant.
      pub fn count_existing(&self, keys: &[Vec<u8>]) -> usize {
@@ -194,6 +216,32 @@ mod tests {
                Err(WrongType)
           );
           assert_eq!(db.get(b"name"), Ok(Some(b"Ada".to_vec())));
+     }
+
+     #[test]
+     fn pop_takes_from_the_chosen_end() {
+          let db = Db::new();
+          insert_list(&db, "q", &["a", "b", "c"]);
+          assert_eq!(db.pop(b"q", Side::Left), Ok(Some(b"a".to_vec())));
+          assert_eq!(db.pop(b"q", Side::Right), Ok(Some(b"c".to_vec())));
+          assert_eq!(list_at(&db, "q"), words(&["b"]));
+     }
+
+     #[test]
+     fn popping_the_last_item_deletes_the_key() {
+          let db = Db::new();
+          insert_list(&db, "q", &["a"]);
+          assert_eq!(db.pop(b"q", Side::Left), Ok(Some(b"a".to_vec())));
+          assert_eq!(db.count_existing(&[b"q".to_vec()]), 0);
+     }
+
+     #[test]
+     fn pop_on_a_missing_key_or_a_string() {
+          let db = Db::new();
+          assert_eq!(db.pop(b"q", Side::Left), Ok(None));
+
+          db.set(b"name".to_vec(), b"Ada".to_vec());
+          assert_eq!(db.pop(b"name", Side::Left), Err(WrongType));
      }
 
      #[test]

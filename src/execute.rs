@@ -23,6 +23,14 @@ pub fn execute(command: Command, session: &mut Session) -> Frame {
             Ok(length) => Frame::Integer(length as i64),
             Err(WrongType) => wrong_type(),
         },
+        // The reply names the key too, because later BLPOP can wait on several keys.
+        Command::BlockingPop { side, key } => match session.db().pop(&key, side) {
+            Ok(Some(item)) => Frame::Array(vec![Frame::Bulk(key), Frame::Bulk(item)]),
+            // Waiting for a push comes in the next step. Until then we give up
+            // at once, like a timeout that has already run out.
+            Ok(None) => Frame::NullArray,
+            Err(WrongType) => wrong_type(),
+        },
         Command::Select { index } => match session.select(index) {
             Ok(()) => Frame::Simple("OK".into()),
             Err(message) => Frame::Error(message.into()),
@@ -144,5 +152,35 @@ mod tests {
 
         assert_eq!(execute(get("q"), &mut session), wrong_type());
         assert_eq!(execute(rpush("name", &["a"]), &mut session), wrong_type());
+    }
+
+    fn blocking_pop(side: Side, key: &str) -> Command {
+        Command::BlockingPop {
+            side,
+            key: key.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn blpop_and_brpop_reply_with_the_key_and_the_item() {
+        let mut session = new_session();
+        execute(rpush("q", &["a", "b", "c"]), &mut session);
+
+        assert_eq!(
+            execute(blocking_pop(Side::Left, "q"), &mut session),
+            Frame::Array(vec![Frame::Bulk(b"q".to_vec()), Frame::Bulk(b"a".to_vec())])
+        );
+        assert_eq!(
+            execute(blocking_pop(Side::Right, "q"), &mut session),
+            Frame::Array(vec![Frame::Bulk(b"q".to_vec()), Frame::Bulk(b"c".to_vec())])
+        );
+    }
+
+    #[test]
+    fn blocking_pop_on_an_empty_key_replies_null_array_for_now() {
+        assert_eq!(
+            execute(blocking_pop(Side::Left, "q"), &mut new_session()),
+            Frame::NullArray
+        );
     }
 }

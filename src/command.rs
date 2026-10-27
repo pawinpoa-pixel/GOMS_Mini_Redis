@@ -26,6 +26,8 @@ pub enum Command {
           key: Vec<u8>,
           values: Vec<Vec<u8>>,
      },
+     /// `BLPOP key timeout` (side = Left) or `BRPOP ...` (side = Right)
+     BlockingPop { side: Side, key: Vec<u8> },
 }
 
 /// The command is unknown or has the wrong arguments.
@@ -86,6 +88,8 @@ impl Command {
                },
                "lpush" => parse_push(Side::Left, "lpush", args),
                "rpush" => parse_push(Side::Right, "rpush", args),
+               "blpop" => parse_blocking_pop(Side::Left, "blpop", args),
+               "brpop" => parse_blocking_pop(Side::Right, "brpop", args),
                "select" => match args {
                     [index] => Ok(Command::Select {
                          index: integer(index)?,
@@ -122,6 +126,35 @@ fn parse_push(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, Comma
           }),
           _ => Err(wrong_number_of_args(name)),
      }
+}
+
+/// BLPOP and BRPOP take the same arguments: a key, then a timeout in seconds.
+/// (More keys come in a later step.)
+fn parse_blocking_pop(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, CommandError> {
+     match args {
+          [key, timeout] => {
+               // Nothing waits yet, so we only check the timeout is valid.
+               seconds(timeout)?;
+               Ok(Command::BlockingPop {
+                    side,
+                    key: key.clone(),
+               })
+          }
+          _ => Err(wrong_number_of_args(name)),
+     }
+}
+
+/// Reads a timeout like `"0"` or `"1.5"` as seconds. It may not be negative.
+fn seconds(word: &[u8]) -> Result<f64, CommandError> {
+     let seconds: f64 = std::str::from_utf8(word)
+          .ok()
+          .and_then(|text| text.parse().ok())
+          .filter(|number: &f64| number.is_finite())
+          .ok_or_else(|| CommandError("ERR timeout is not a float or out of range".into()))?;
+     if seconds < 0.0 {
+          return Err(CommandError("ERR timeout is negative".into()));
+     }
+     Ok(seconds)
 }
 
 /// Reads an argument like `"3"` as a number.
@@ -234,6 +267,40 @@ mod tests {
           assert_eq!(
                Command::from_frame(command(&["LPUSH"])),
                error("ERR wrong number of arguments for 'lpush' command")
+          );
+     }
+
+     #[test]
+     fn parses_blpop_and_brpop() {
+          assert_eq!(
+               Command::from_frame(command(&["BLPOP", "q", "0"])),
+               Ok(Command::BlockingPop {
+                    side: Side::Left,
+                    key: b"q".to_vec()
+               })
+          );
+          assert_eq!(
+               Command::from_frame(command(&["brpop", "q", "1.5"])),
+               Ok(Command::BlockingPop {
+                    side: Side::Right,
+                    key: b"q".to_vec()
+               })
+          );
+     }
+
+     #[test]
+     fn rejects_blocking_pop_with_bad_args() {
+          assert_eq!(
+               Command::from_frame(command(&["BLPOP", "q"])),
+               error("ERR wrong number of arguments for 'blpop' command")
+          );
+          assert_eq!(
+               Command::from_frame(command(&["BLPOP", "q", "soon"])),
+               error("ERR timeout is not a float or out of range")
+          );
+          assert_eq!(
+               Command::from_frame(command(&["BRPOP", "q", "-1"])),
+               error("ERR timeout is negative")
           );
      }
 
