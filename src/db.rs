@@ -67,20 +67,23 @@ pub enum Side {
 pub struct WrongType;
 
 /// What BLPOP / BRPOP got when it asked for an item.
-#[derive(Debug)]
 pub enum Popped {
-     /// The list had an item, so we took it straight away.
-     Item(Vec<u8>),
-     /// The list was empty, so we joined the line. Pass the ticket to `Db::wait`.
+     /// One of the lists had an item, so we took it straight away: (key, item).
+     Item(Vec<u8>, Vec<u8>),
+     /// All the lists were empty, so we joined the line. Call `Ticket::wait`.
      Waiting(Ticket),
 }
 
+/// The key a waiting client was served from, and the item it got.
+type Served = (Vec<u8>, Vec<u8>);
+
 /// Our place in the line of waiting clients, like a numbered ticket at a bakery.
+/// One ticket stands in the line of every key the client waits on.
 /// A push sends our item through `receiver`.
-#[derive(Debug)]
 pub struct Ticket {
+     db: Db,
      number: u64,
-     receiver: oneshot::Receiver<Vec<u8>>,
+     receiver: oneshot::Receiver<Served>,
 }
 
 /// One database: a handle to a shared store. Cloning it is cheap: every clone points
@@ -104,10 +107,11 @@ struct Store {
 
 /// A client waiting in BLPOP / BRPOP.
 struct Waiter {
-     key: Vec<u8>,
+     /// Every key it waits on. Whichever gets an item first serves it.
+     keys: Vec<Vec<u8>>,
      side: Side,
      /// Where to send the item. Sending wakes the client up.
-     sender: oneshot::Sender<Vec<u8>>,
+     sender: oneshot::Sender<Served>,
 }
 
 impl Db {
@@ -141,46 +145,24 @@ impl Db {
           Ok(length)
      }
 
-     /// Takes an item from the `side` end of the list at `key` if there is one.
-     /// If not, joins the line of clients waiting on `key`.
+     /// Looks at `keys` in order and takes an item from the `side` end of the
+     /// first list that has one. If they're all empty, joins the line of every key.
      /// Both happen under one lock, so no push can slip in between.
-     pub fn pop_or_wait(&self, key: &[u8], side: Side) -> Result<Popped, WrongType> {
+     pub fn pop_or_wait(&self, keys: &[Vec<u8>], side: Side) -> Result<Popped, WrongType> {
           let mut store = self.store.lock().unwrap();
-          if let Some(item) = store.pop(key, side)? {
-               return Ok(Popped::Item(item));
+          for key in keys {
+               if let Some(item) = store.pop(key, side)? {
+                    return Ok(Popped::Item(key.clone(), item));
+               }
           }
 
           let (sender, receiver) = oneshot::channel();
-          let number = store.add_waiter(key.to_vec(), side, sender);
-          Ok(Popped::Waiting(Ticket { number, receiver }))
-     }
-
-     /// Waits until a push hands us an item. Gives up after `timeout`
-     /// (`None` means wait forever) and then returns `None`.
-     pub async fn wait(&self, ticket: Ticket, timeout: Option<Duration>) -> Option<Vec<u8>> {
-          let Ticket { number, mut receiver } = ticket;
-          let Some(timeout) = timeout else {
-               return receiver.await.ok();
-          };
-
-          match tokio::time::timeout(timeout, &mut receiver).await {
-               Ok(item) => item.ok(),
-               Err(_time_is_up) => self.give_up(number, receiver),
-          }
-     }
-
-     /// Leaves the line after a timeout.
-     ///
-     /// There's a race: a push may have handed us an item just after the timer went off,
-     /// but before we got here. So, under the lock, we check which happened first.
-     fn give_up(&self, number: u64, mut receiver: oneshot::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
-          let mut store = self.store.lock().unwrap();
-          match store.remove_waiter(number) {
-               // We were still in line: we really timed out.
-               Some(_) => None,
-               // We had already left the line, so a push served us. Take that item.
-               None => receiver.try_recv().ok(),
-          }
+          let number = store.add_waiter(keys.to_vec(), side, sender);
+          Ok(Popped::Waiting(Ticket {
+               db: self.clone(),
+               number,
+               receiver,
+          }))
      }
 
      /// Counts how many of `keys` exist. A key listed twice counts twice.
@@ -188,6 +170,45 @@ impl Db {
      pub fn count_existing(&self, keys: &[Vec<u8>]) -> usize {
           let store = self.store.lock().unwrap();
           keys.iter().filter(|key| store.entries.contains_key(*key)).count()
+     }
+}
+
+impl Ticket {
+     /// Waits until a push hands us an item. Gives up after `timeout`
+     /// (`None` means wait forever) and then returns `None`.
+     pub async fn wait(mut self, timeout: Option<Duration>) -> Option<Served> {
+          let Some(timeout) = timeout else {
+               return (&mut self.receiver).await.ok();
+          };
+
+          match tokio::time::timeout(timeout, &mut self.receiver).await {
+               Ok(served) => served.ok(),
+               Err(_time_is_up) => self.give_up(),
+          }
+     }
+
+     /// Leaves the line after a timeout.
+     ///
+     /// There's a race: a push may have handed us an item just after the timer went off,
+     /// but before we got here. So, under the lock, we check which happened first.
+     fn give_up(&mut self) -> Option<Served> {
+          let mut store = self.db.store.lock().unwrap();
+          match store.remove_waiter(self.number) {
+               // We were still in line: we really timed out.
+               Some(_) => None,
+               // We had already left the line, so a push served us. Take that item.
+               None => self.receiver.try_recv().ok(),
+          }
+     }
+}
+
+/// A ticket that is thrown away leaves the line. That happens when the client
+/// disconnects while it waits, so no push hands an item to a client that's gone.
+/// (After the client was served or gave up, it's no longer in line and this does nothing.)
+impl Drop for Ticket {
+     fn drop(&mut self) {
+          let mut store = self.db.store.lock().unwrap();
+          store.remove_waiter(self.number);
      }
 }
 
@@ -238,23 +259,33 @@ impl Store {
           Ok(item)
      }
 
-     /// Puts a new waiter at the back of the line for `key`. Returns its ticket number.
-     fn add_waiter(&mut self, key: Vec<u8>, side: Side, sender: oneshot::Sender<Vec<u8>>) -> u64 {
+     /// Puts a new waiter at the back of the line of each of `keys`.
+     /// Returns its ticket number.
+     fn add_waiter(&mut self, keys: Vec<Vec<u8>>, side: Side, sender: oneshot::Sender<Served>) -> u64 {
           let number = self.next_ticket;
           self.next_ticket += 1;
 
-          self.lines.entry(key.clone()).or_default().push_back(number);
-          self.waiters.insert(number, Waiter { key, side, sender });
+          for key in &keys {
+               let line = self.lines.entry(key.clone()).or_default();
+               // A key listed twice still means one place in its line.
+               if !line.contains(&number) {
+                    line.push_back(number);
+               }
+          }
+          self.waiters.insert(number, Waiter { keys, side, sender });
           number
      }
 
-     /// Takes a waiter out of the line. Returns `None` if it already left.
+     /// Takes a waiter out of the lines of all its keys.
+     /// Returns `None` if it already left.
      fn remove_waiter(&mut self, number: u64) -> Option<Waiter> {
           let waiter = self.waiters.remove(&number)?;
-          if let Some(line) = self.lines.get_mut(&waiter.key) {
-               line.retain(|&n| n != number);
-               if line.is_empty() {
-                    self.lines.remove(&waiter.key);
+          for key in &waiter.keys {
+               if let Some(line) = self.lines.get_mut(key) {
+                    line.retain(|&n| n != number);
+                    if line.is_empty() {
+                         self.lines.remove(key);
+                    }
                }
           }
           Some(waiter)
@@ -272,12 +303,11 @@ impl Store {
                     return; // the list is empty
                };
 
+               // Leaving every line means no other key can serve this client again.
                let waiter = self.remove_waiter(number).expect("the waiter is in line");
-               if let Err(item) = waiter.sender.send(item) {
-                    // That client stopped waiting (it disconnected). Put the
-                    // item back where it was and try the next client in line.
-                    let _ = self.push(key.to_vec(), vec![item], side);
-               }
+               // This can't fail: a client that stops waiting leaves the line
+               // first (see `Drop for Ticket`), so whoever is in line is listening.
+               let _ = waiter.sender.send((key.to_vec(), item));
           }
      }
 }
@@ -326,12 +356,18 @@ mod tests {
           }
      }
 
-     /// Asks for an item and expects to wait for it.
-     fn join_line(db: &Db, key: &str, side: Side) -> Ticket {
-          match db.pop_or_wait(key.as_bytes(), side) {
+     /// Asks for an item from `keys` and expects to wait for it.
+     fn join_line(db: &Db, keys: &[&str], side: Side) -> Ticket {
+          match db.pop_or_wait(&words(keys), side) {
                Ok(Popped::Waiting(ticket)) => ticket,
-               other => panic!("expected to wait, got {other:?}"),
+               Ok(Popped::Item(..)) => panic!("expected to wait, but got an item"),
+               Err(WrongType) => panic!("expected to wait, but got WRONGTYPE"),
           }
+     }
+
+     /// What a client gets: the key it was served from, and the item.
+     fn served(key: &str, item: &str) -> Option<Served> {
+          Some((key.as_bytes().to_vec(), item.as_bytes().to_vec()))
      }
 
      #[test]
@@ -367,12 +403,20 @@ mod tests {
           assert_eq!(db.get(b"name"), Ok(Some(b"Ada".to_vec())));
      }
 
+     /// Asks for an item from `keys` and expects to get one straight away.
+     fn pop_now(db: &Db, keys: &[&str], side: Side) -> Option<Served> {
+          match db.pop_or_wait(&words(keys), side) {
+               Ok(Popped::Item(key, item)) => Some((key, item)),
+               _ => None,
+          }
+     }
+
      #[test]
      fn pop_takes_from_the_chosen_end() {
           let db = Db::new();
           insert_list(&db, "q", &["a", "b", "c"]);
-          assert!(matches!(db.pop_or_wait(b"q", Side::Left), Ok(Popped::Item(item)) if item == b"a"));
-          assert!(matches!(db.pop_or_wait(b"q", Side::Right), Ok(Popped::Item(item)) if item == b"c"));
+          assert_eq!(pop_now(&db, &["q"], Side::Left), served("q", "a"));
+          assert_eq!(pop_now(&db, &["q"], Side::Right), served("q", "c"));
           assert_eq!(list_at(&db, "q"), words(&["b"]));
      }
 
@@ -380,7 +424,7 @@ mod tests {
      fn popping_the_last_item_deletes_the_key() {
           let db = Db::new();
           insert_list(&db, "q", &["a"]);
-          assert!(matches!(db.pop_or_wait(b"q", Side::Left), Ok(Popped::Item(_))));
+          assert_eq!(pop_now(&db, &["q"], Side::Left), served("q", "a"));
           assert_eq!(db.count_existing(&[b"q".to_vec()]), 0);
      }
 
@@ -388,40 +432,65 @@ mod tests {
      fn pop_on_a_string_is_wrong_type() {
           let db = Db::new();
           db.set(b"name".to_vec(), b"Ada".to_vec());
-          assert!(matches!(db.pop_or_wait(b"name", Side::Left), Err(WrongType)));
+          assert!(matches!(db.pop_or_wait(&words(&["name"]), Side::Left), Err(WrongType)));
+     }
+
+     #[test]
+     fn pop_takes_from_the_first_key_that_has_items() {
+          let db = Db::new();
+          insert_list(&db, "second", &["b"]);
+          insert_list(&db, "third", &["c"]);
+          assert_eq!(
+               pop_now(&db, &["first", "second", "third"], Side::Left),
+               served("second", "b")
+          );
+          assert_eq!(list_at(&db, "third"), words(&["c"]));
      }
 
      #[tokio::test]
      async fn a_push_hands_its_item_to_the_waiting_client() {
           let db = Db::new();
-          let ticket = join_line(&db, "q", Side::Left);
+          let ticket = join_line(&db, &["q"], Side::Left);
 
           // The push still reports the length it made, like Redis...
           assert_eq!(db.push(b"q".to_vec(), words(&["a"]), Side::Right), Ok(1));
           // ...but the item went straight to the waiting client, not into the list.
           assert_eq!(db.count_existing(&[b"q".to_vec()]), 0);
-          assert_eq!(db.wait(ticket, None).await, Some(b"a".to_vec()));
+          assert_eq!(ticket.wait(None).await, served("q", "a"));
      }
 
      #[tokio::test]
      async fn waiting_clients_are_served_oldest_first() {
           let db = Db::new();
-          let first = join_line(&db, "q", Side::Left);
-          let second = join_line(&db, "q", Side::Left);
+          let first = join_line(&db, &["q"], Side::Left);
+          let second = join_line(&db, &["q"], Side::Left);
 
           db.push(b"q".to_vec(), words(&["a", "b", "c"]), Side::Right).unwrap();
 
-          assert_eq!(db.wait(first, None).await, Some(b"a".to_vec()));
-          assert_eq!(db.wait(second, None).await, Some(b"b".to_vec()));
+          assert_eq!(first.wait(None).await, served("q", "a"));
+          assert_eq!(second.wait(None).await, served("q", "b"));
           // Nobody else was waiting, so "c" stays in the list.
           assert_eq!(list_at(&db, "q"), words(&["c"]));
      }
 
      #[tokio::test]
+     async fn a_client_waiting_on_several_keys_is_served_once() {
+          let db = Db::new();
+          let ticket = join_line(&db, &["x", "y"], Side::Left);
+
+          db.push(b"y".to_vec(), words(&["from y"]), Side::Right).unwrap();
+          assert_eq!(ticket.wait(None).await, served("y", "from y"));
+
+          // The client left the line of "x" too, so this item stays in the list.
+          db.push(b"x".to_vec(), words(&["from x"]), Side::Right).unwrap();
+          assert_eq!(list_at(&db, "x"), words(&["from x"]));
+     }
+
+     #[tokio::test]
      async fn waiting_times_out_and_leaves_the_line() {
           let db = Db::new();
-          let ticket = join_line(&db, "q", Side::Left);
-          assert_eq!(db.wait(ticket, Some(Duration::from_millis(10))).await, None);
+          let ticket = join_line(&db, &["q"], Side::Left);
+          assert_eq!(ticket.wait(Some(Duration::from_millis(10))).await, None);
 
           // A later push isn't handed to the client that gave up.
           db.push(b"q".to_vec(), words(&["a"]), Side::Right).unwrap();
@@ -432,22 +501,31 @@ mod tests {
      fn a_push_just_before_giving_up_still_counts() {
           // The timer has gone off, but a push served us before we took the lock.
           let db = Db::new();
-          let Ticket { number, receiver } = join_line(&db, "q", Side::Left);
+          let mut ticket = join_line(&db, &["q"], Side::Left);
           db.push(b"q".to_vec(), words(&["a"]), Side::Right).unwrap();
 
-          assert_eq!(db.give_up(number, receiver), Some(b"a".to_vec()));
+          assert_eq!(ticket.give_up(), served("q", "a"));
+     }
+
+     #[tokio::test]
+     async fn a_client_that_disconnects_leaves_the_line() {
+          let db = Db::new();
+          let gone = join_line(&db, &["q"], Side::Left);
+          let still_here = join_line(&db, &["q"], Side::Left);
+
+          drop(gone); // what happens to the ticket when its client disconnects
+          db.push(b"q".to_vec(), words(&["a"]), Side::Right).unwrap();
+
+          assert_eq!(still_here.wait(None).await, served("q", "a"));
      }
 
      #[test]
-     fn a_client_that_stopped_waiting_does_not_lose_the_item() {
+     fn a_disconnected_client_does_not_take_items() {
           let db = Db::new();
-          drop(join_line(&db, "q", Side::Left)); // like a client that disconnected
-          let ticket = join_line(&db, "q", Side::Left);
+          drop(join_line(&db, &["q"], Side::Left));
 
           db.push(b"q".to_vec(), words(&["a"]), Side::Right).unwrap();
-
-          let Ticket { mut receiver, .. } = ticket;
-          assert_eq!(receiver.try_recv().ok(), Some(b"a".to_vec()));
+          assert_eq!(list_at(&db, "q"), words(&["a"]));
      }
 
      #[test]

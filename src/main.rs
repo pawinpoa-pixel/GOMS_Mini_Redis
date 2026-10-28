@@ -41,7 +41,16 @@ async fn handle_client(socket: TcpStream, databases: Databases) -> std::io::Resu
 
     while let Some(frame) = connection.read_frame().await? {
         let reply = match Command::from_frame(frame) {
-            Ok(command) => execute(command, &mut session).await,
+            // Run the command, but stop if the client hangs up first. Only a
+            // waiting BLPOP / BRPOP takes long enough for that to happen.
+            // Stopping drops the BLPOP's ticket, which takes it out of the line.
+            Ok(command) => tokio::select! {
+                // `biased` checks the command first, so a command that's
+                // already done always gets its reply.
+                biased;
+                reply = execute(command, &mut session) => reply,
+                closed = connection.closed() => return closed,
+            },
             // A bad command gets an error reply, but the client stays connected.
             Err(e) => e.into_frame(),
         };

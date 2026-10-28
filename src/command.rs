@@ -9,6 +9,9 @@ use std::fmt;
 use crate::db::Side;
 use std::time::Duration;
 
+/// Our spec lets BLPOP / BRPOP wait on at most this many keys.
+pub const MAX_BLOCKING_KEYS: usize = 5;
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
      /// `PING` or `PING message`
@@ -27,11 +30,11 @@ pub enum Command {
           key: Vec<u8>,
           values: Vec<Vec<u8>>,
      },
-     /// `BLPOP key timeout` (side = Left) or `BRPOP ...` (side = Right).
+     /// `BLPOP key [key ...] timeout` (side = Left) or `BRPOP ...` (side = Right).
      /// A timeout of `None` means wait forever.
      BlockingPop {
           side: Side,
-          key: Vec<u8>,
+          keys: Vec<Vec<u8>>,
           timeout: Option<Duration>,
      },
 }
@@ -134,13 +137,15 @@ fn parse_push(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, Comma
      }
 }
 
-/// BLPOP and BRPOP take the same arguments: a key, then a timeout in seconds.
-/// (More keys come in a later step.)
+/// BLPOP and BRPOP take the same arguments: 1 to 5 keys, then a timeout in seconds.
 fn parse_blocking_pop(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, CommandError> {
      match args {
-          [key, seconds] => Ok(Command::BlockingPop {
+          [keys @ .., _] if keys.len() > MAX_BLOCKING_KEYS => Err(CommandError(format!(
+               "ERR '{name}' can wait on at most {MAX_BLOCKING_KEYS} keys"
+          ))),
+          [keys @ .., seconds] if !keys.is_empty() => Ok(Command::BlockingPop {
                side,
-               key: key.clone(),
+               keys: keys.to_vec(),
                timeout: timeout(seconds)?,
           }),
           _ => Err(wrong_number_of_args(name)),
@@ -286,7 +291,7 @@ mod tests {
                Command::from_frame(command(&["BLPOP", "q", "0"])),
                Ok(Command::BlockingPop {
                     side: Side::Left,
-                    key: b"q".to_vec(),
+                    keys: vec![b"q".to_vec()],
                     timeout: None
                })
           );
@@ -294,9 +299,31 @@ mod tests {
                Command::from_frame(command(&["brpop", "q", "1.5"])),
                Ok(Command::BlockingPop {
                     side: Side::Right,
-                    key: b"q".to_vec(),
+                    keys: vec![b"q".to_vec()],
                     timeout: Some(Duration::from_millis(1500))
                })
+          );
+     }
+
+     #[test]
+     fn blpop_takes_up_to_5_keys() {
+          assert_eq!(
+               Command::from_frame(command(&["BLPOP", "a", "b", "c", "d", "e", "0"])),
+               Ok(Command::BlockingPop {
+                    side: Side::Left,
+                    keys: vec![
+                         b"a".to_vec(),
+                         b"b".to_vec(),
+                         b"c".to_vec(),
+                         b"d".to_vec(),
+                         b"e".to_vec()
+                    ],
+                    timeout: None
+               })
+          );
+          assert_eq!(
+               Command::from_frame(command(&["BLPOP", "a", "b", "c", "d", "e", "f", "0"])),
+               error("ERR 'blpop' can wait on at most 5 keys")
           );
      }
 

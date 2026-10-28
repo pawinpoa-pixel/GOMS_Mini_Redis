@@ -26,8 +26,8 @@ pub async fn execute(command: Command, session: &mut Session) -> Frame {
             Ok(length) => Frame::Integer(length as i64),
             Err(WrongType) => wrong_type(),
         },
-        Command::BlockingPop { side, key, timeout } => {
-            blocking_pop(session.db(), side, key, timeout).await
+        Command::BlockingPop { side, keys, timeout } => {
+            blocking_pop(session.db(), side, &keys, timeout).await
         }
         Command::Select { index } => match session.select(index) {
             Ok(()) => Frame::Simple("OK".into()),
@@ -37,21 +37,21 @@ pub async fn execute(command: Command, session: &mut Session) -> Frame {
 }
 
 /// BLPOP / BRPOP: take an item now if there is one, or wait in line for a push.
-async fn blocking_pop(db: &Db, side: Side, key: Vec<u8>, timeout: Option<Duration>) -> Frame {
-    let ticket = match db.pop_or_wait(&key, side) {
-        Ok(Popped::Item(item)) => return key_and_item(key, item),
+async fn blocking_pop(db: &Db, side: Side, keys: &[Vec<u8>], timeout: Option<Duration>) -> Frame {
+    let ticket = match db.pop_or_wait(keys, side) {
+        Ok(Popped::Item(key, item)) => return key_and_item(key, item),
         Ok(Popped::Waiting(ticket)) => ticket,
         Err(WrongType) => return wrong_type(),
     };
 
-    match db.wait(ticket, timeout).await {
-        Some(item) => key_and_item(key, item),
+    match ticket.wait(timeout).await {
+        Some((key, item)) => key_and_item(key, item),
         // Timed out. Redis replies with a null array.
         None => Frame::NullArray,
     }
 }
 
-/// The reply names the key too, because later BLPOP can wait on several keys.
+/// The reply names the key too, because BLPOP can wait on several keys.
 fn key_and_item(key: Vec<u8>, item: Vec<u8>) -> Frame {
     Frame::Array(vec![Frame::Bulk(key), Frame::Bulk(item)])
 }
@@ -172,10 +172,10 @@ mod tests {
         assert_eq!(execute(rpush("name", &["a"]), &mut session).await, wrong_type());
     }
 
-    fn blpop(key: &str, timeout: Option<Duration>) -> Command {
+    fn blpop(keys: &[&str], timeout: Option<Duration>) -> Command {
         Command::BlockingPop {
             side: Side::Left,
-            key: key.as_bytes().to_vec(),
+            keys: keys.iter().map(|k| k.as_bytes().to_vec()).collect(),
             timeout,
         }
     }
@@ -183,13 +183,13 @@ mod tests {
     fn brpop(key: &str) -> Command {
         Command::BlockingPop {
             side: Side::Right,
-            key: key.as_bytes().to_vec(),
+            keys: vec![key.as_bytes().to_vec()],
             timeout: None,
         }
     }
 
-    fn key_and(item: &str) -> Frame {
-        Frame::Array(vec![Frame::Bulk(b"q".to_vec()), Frame::Bulk(item.as_bytes().to_vec())])
+    fn key_and_item_reply(key: &str, item: &str) -> Frame {
+        key_and_item(key.as_bytes().to_vec(), item.as_bytes().to_vec())
     }
 
     #[tokio::test]
@@ -197,8 +197,8 @@ mod tests {
         let mut session = new_session();
         execute(rpush("q", &["a", "b", "c"]), &mut session).await;
 
-        assert_eq!(execute(blpop("q", None), &mut session).await, key_and("a"));
-        assert_eq!(execute(brpop("q"), &mut session).await, key_and("c"));
+        assert_eq!(execute(blpop(&["q"], None), &mut session).await, key_and_item_reply("q", "a"));
+        assert_eq!(execute(brpop("q"), &mut session).await, key_and_item_reply("q", "c"));
     }
 
     #[tokio::test]
@@ -208,17 +208,31 @@ mod tests {
         let mut pushing = Session::new(databases);
 
         // The waiting client runs in its own task, like a real client would.
-        let blocked = tokio::spawn(async move { execute(blpop("q", None), &mut waiting).await });
+        let blocked = tokio::spawn(async move { execute(blpop(&["q"], None), &mut waiting).await });
         // Give it a moment to join the line before we push.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(execute(rpush("q", &["a"]), &mut pushing).await, Frame::Integer(1));
-        assert_eq!(blocked.await.unwrap(), key_and("a"));
+        assert_eq!(blocked.await.unwrap(), key_and_item_reply("q", "a"));
+    }
+
+    #[tokio::test]
+    async fn blpop_on_several_keys_names_the_key_that_served_it() {
+        let databases = Databases::new();
+        let mut waiting = Session::new(databases.clone());
+        let mut pushing = Session::new(databases);
+
+        let blocked =
+            tokio::spawn(async move { execute(blpop(&["x", "y", "z"], None), &mut waiting).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        execute(rpush("z", &["hello"]), &mut pushing).await;
+        assert_eq!(blocked.await.unwrap(), key_and_item_reply("z", "hello"));
     }
 
     #[tokio::test]
     async fn blpop_times_out_with_a_null_array() {
-        let reply = execute(blpop("q", Some(Duration::from_millis(10))), &mut new_session()).await;
+        let reply = execute(blpop(&["q"], Some(Duration::from_millis(10))), &mut new_session()).await;
         assert_eq!(reply, Frame::NullArray);
     }
 }

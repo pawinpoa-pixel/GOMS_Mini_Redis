@@ -57,6 +57,21 @@ impl Connection {
                }
           }
 
+     /// Waits until the client closes the connection.
+     ///
+     /// Used while a command waits (BLPOP), so we notice a client that leaves.
+     /// Any bytes that arrive meanwhile are kept for the next `read_frame`.
+     pub async fn closed(&mut self) -> io::Result<()> {
+          let mut chunk = [0u8; 4096];
+          loop {
+               let n = self.socket.read(&mut chunk).await?;
+               if n == 0 {
+                    return Ok(());
+               }
+               self.buffer.extend_from_slice(&chunk[..n]);
+          }
+     }
+
      pub async fn write_frame(&mut self, frame: &Frame) -> io::Result<()> {
           self.socket.write_all(&frame.encode()).await
      }
