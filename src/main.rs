@@ -41,7 +41,7 @@ async fn handle_client(socket: TcpStream, databases: Databases) -> std::io::Resu
 
     while let Some(frame) = connection.read_frame().await? {
         let reply = match Command::from_frame(frame) {
-            Ok(command) => execute(command, &mut session),
+            Ok(command) => execute(command, &mut session).await,
             // A bad command gets an error reply, but the client stays connected.
             Err(e) => e.into_frame(),
         };

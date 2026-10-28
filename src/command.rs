@@ -7,6 +7,7 @@
 use crate::frame::Frame;
 use std::fmt;
 use crate::db::Side;
+use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -26,8 +27,13 @@ pub enum Command {
           key: Vec<u8>,
           values: Vec<Vec<u8>>,
      },
-     /// `BLPOP key timeout` (side = Left) or `BRPOP ...` (side = Right)
-     BlockingPop { side: Side, key: Vec<u8> },
+     /// `BLPOP key timeout` (side = Left) or `BRPOP ...` (side = Right).
+     /// A timeout of `None` means wait forever.
+     BlockingPop {
+          side: Side,
+          key: Vec<u8>,
+          timeout: Option<Duration>,
+     },
 }
 
 /// The command is unknown or has the wrong arguments.
@@ -132,20 +138,18 @@ fn parse_push(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, Comma
 /// (More keys come in a later step.)
 fn parse_blocking_pop(side: Side, name: &str, args: &[Vec<u8>]) -> Result<Command, CommandError> {
      match args {
-          [key, timeout] => {
-               // Nothing waits yet, so we only check the timeout is valid.
-               seconds(timeout)?;
-               Ok(Command::BlockingPop {
-                    side,
-                    key: key.clone(),
-               })
-          }
+          [key, seconds] => Ok(Command::BlockingPop {
+               side,
+               key: key.clone(),
+               timeout: timeout(seconds)?,
+          }),
           _ => Err(wrong_number_of_args(name)),
      }
 }
 
-/// Reads a timeout like `"0"` or `"1.5"` as seconds. It may not be negative.
-fn seconds(word: &[u8]) -> Result<f64, CommandError> {
+/// Reads a timeout in seconds, like `"1.5"`. It may not be negative.
+/// `"0"` means wait forever, which we write as `None`.
+fn timeout(word: &[u8]) -> Result<Option<Duration>, CommandError> {
      let seconds: f64 = std::str::from_utf8(word)
           .ok()
           .and_then(|text| text.parse().ok())
@@ -154,7 +158,13 @@ fn seconds(word: &[u8]) -> Result<f64, CommandError> {
      if seconds < 0.0 {
           return Err(CommandError("ERR timeout is negative".into()));
      }
-     Ok(seconds)
+     if seconds == 0.0 {
+          return Ok(None);
+     }
+     match Duration::try_from_secs_f64(seconds) {
+          Ok(duration) => Ok(Some(duration)),
+          Err(_) => Err(CommandError("ERR timeout is out of range".into())),
+     }
 }
 
 /// Reads an argument like `"3"` as a number.
@@ -276,14 +286,16 @@ mod tests {
                Command::from_frame(command(&["BLPOP", "q", "0"])),
                Ok(Command::BlockingPop {
                     side: Side::Left,
-                    key: b"q".to_vec()
+                    key: b"q".to_vec(),
+                    timeout: None
                })
           );
           assert_eq!(
                Command::from_frame(command(&["brpop", "q", "1.5"])),
                Ok(Command::BlockingPop {
                     side: Side::Right,
-                    key: b"q".to_vec()
+                    key: b"q".to_vec(),
+                    timeout: Some(Duration::from_millis(1500))
                })
           );
      }
