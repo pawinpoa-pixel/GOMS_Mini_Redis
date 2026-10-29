@@ -98,4 +98,19 @@ mod tests {
           assert_eq!(Frame::Null.encode(), b"$-1\r\n");
           assert_eq!(Frame::NullArray.encode(), b"*-1\r\n");
      }
+
+     #[test]
+     fn encodes_array() {
+          // What BLPOP replies: the key and the popped value.
+          let frame = Frame::Array(vec![bulk("list"), bulk("a")]);
+          assert_eq!(frame.encode(), b"*2\r\n$4\r\nlist\r\n$1\r\na\r\n");
+     }
+
+     #[test]
+     fn encodes_empty_and_nested_arrays() {
+          assert_eq!(Frame::Array(vec![]).encode(), b"*0\r\n");
+
+          let nested = Frame::Array(vec![Frame::Integer(1), Frame::Array(vec![bulk("x")])]);
+          assert_eq!(nested.encode(), b"*2\r\n:1\r\n*1\r\n$1\r\nx\r\n");
+     }
 }

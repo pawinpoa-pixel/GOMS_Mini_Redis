@@ -362,4 +362,74 @@ mod tests {
                error("ERR wrong number of arguments for 'select' command")
           );
      }
+
+     #[test]
+     fn parses_get() {
+          assert_eq!(
+               Command::from_frame(command(&["GET", "name"])),
+               Ok(Command::Get {
+                    key: b"name".to_vec()
+               })
+          );
+     }
+
+     #[test]
+     fn parses_set() {
+          assert_eq!(
+               Command::from_frame(command(&["SET", "name", "Ada"])),
+               Ok(Command::Set {
+                    key: b"name".to_vec(),
+                    value: b"Ada".to_vec()
+               })
+          );
+     }
+
+     #[test]
+     fn rejects_empty_command() {
+          assert_eq!(
+               Command::from_frame(command(&[])),
+               error("ERR empty command")
+          );
+     }
+
+     #[test]
+     fn rejects_exists_without_keys() {
+          assert_eq!(
+               Command::from_frame(command(&["EXISTS"])),
+               error("ERR wrong number of arguments for 'exists' command")
+          );
+     }
+
+     #[test]
+     fn rejects_frames_that_are_not_an_array_of_bulk_strings() {
+          let not_array = Frame::Simple("PING".into());
+          let not_bulk = Frame::Array(vec![Frame::Integer(1)]);
+          let expected = error("ERR expected an array of bulk strings");
+
+          assert_eq!(Command::from_frame(not_array), expected);
+          assert_eq!(Command::from_frame(not_bulk), expected);
+     }
+
+     #[test]
+     fn rejects_get_with_wrong_number_of_args() {
+          let expected = error("ERR wrong number of arguments for 'get' command");
+          assert_eq!(Command::from_frame(command(&["GET"])), expected);
+          assert_eq!(Command::from_frame(command(&["GET", "a", "b"])), expected);
+     }
+
+     #[test]
+     fn rejects_set_options() {
+          assert_eq!(
+               Command::from_frame(command(&["SET", "name", "Ada", "EX", "10"])),
+               error("ERR syntax error")
+          );
+     }
+
+     #[test]
+     fn rejects_unknown_command() {
+          assert_eq!(
+               Command::from_frame(command(&["FLY", "away"])),
+               error("ERR unknown command 'FLY'")
+          );
+     }
 }
