@@ -179,6 +179,32 @@ printf '*1\r\n$4\r\nPING\r\n' | nc 127.0.0.1 6379
 cargo test
 ```
 
+This runs 82 tests. Most files test themselves, and `src/server.rs` starts a real server on a
+free port and talks to it over TCP. They check, among other things:
+
+- RESP2 in both directions, including a command that arrives in pieces and several commands sent at once.
+- Every command's arguments and error replies (wrong number of arguments, bad timeouts, more than 5 keys, `WRONGTYPE`).
+- `SELECT`: database 0 at the start, indexes 0 to 15 only, and refused after the first command.
+- Blocking pops: waiting clients are served oldest first, a client waiting on several keys is served
+  only once, the timeout race, and a client that disconnects while waiting never takes an item.
+- Over TCP: a `BLPOP` woken by a push from another client, and 10 clients pushing 20 items each
+  at the same time, which must see exactly the lengths 1 to 200 (no two pushes overlap).
+
+## How it stays linearizable
+
+**Linearizable** means that even when commands from many clients overlap in time, the results are
+the same as if every command happened at **one single instant**, somewhere between when it was sent
+and when its reply came back. If command X got its reply before command Y was sent, X must appear
+to happen first.
+
+### One command, one lock
+
+Each of the 16 databases keeps everything behind **one lock** (a `Mutex`): the data, and the lines
+of clients waiting in `BLPOP` / `BRPOP`. A command takes the lock, does all of its work, and lets go.
+Only one command can hold the lock at a time, so the moments when commands hold it form one clear
+order, and each command sees exactly the effects of the commands before it. That moment is the
+command's single instant:
+
 | Command | Its single instant |
 |---|---|
 | `GET`, `SET`, `EXISTS`, `RPUSH`, `LPUSH` | while it holds its database's lock |
@@ -186,6 +212,39 @@ cargo test
 | `BLPOP` / `BRPOP` that waits and is served | when a push hands it the item, inside the push's lock |
 | `BLPOP` / `BRPOP` that times out | when it takes the lock and leaves the line |
 | `SELECT` | changes only that client's own setting, so it needs no lock |
+| `PING` | touches no data (the assignment exempts it) |
+
+Using one lock per database instead of one for the whole server is still linearizable: every
+command touches only one database, and databases never share data. Linearizability is *local*,
+so if each database is linearizable on its own, the whole server is.
+
+### The blocking commands
+
+A waiting `BLPOP` can last a long time, so it can't hold the lock while it waits. Instead it takes
+a numbered **ticket**, like at a bakery, and joins a line. Each key has its own line, oldest ticket
+first. Each part below closes one way it could go wrong:
+
+1. **Checking and joining happen under one lock.** `BLPOP` looks at its keys in order and takes an
+   item from the first list that has one. If they're all empty, it joins the line of every key
+   *before* letting go of the lock. So a push can't slip in between the check and the join and be
+   missed (a "lost wake-up").
+2. **A push serves the line before it lets go.** `RPUSH` / `LPUSH` adds its items and, still holding
+   the lock, hands them to the clients at the front of that key's line. So a newer `BLPOP` can never
+   grab an item that an older waiting client is owed: first come, first served. Like Redis, the push
+   replies with the list's length right after the push, before the waiting clients took their items.
+3. **Being served removes the ticket from every line.** A client waiting on several keys has a
+   ticket in each of their lines. When one key serves it, the ticket leaves all of them at once, so
+   it is never served twice.
+4. **A timeout checks before it gives up.** When the timer runs out, a push may have served the
+   client a moment earlier. So the client takes the lock and checks whether it is still in line.
+   If it is, it leaves the line and replies `(nil)`. If not, a push got there first, and it replies
+   with that item instead of losing it.
+5. **A client that disconnects leaves the line.** The server notices when a waiting client hangs up
+   and throws its ticket away, which removes it from every line. So no push ever hands an item to a
+   client that's gone; the next client in line gets it.
+
+Together these keep one rule true: **whenever nobody holds the lock, a key with waiting clients has
+no items.** An item is never left sitting in a list while someone is waiting for it.
 
 ## Project layout
 
